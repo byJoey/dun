@@ -1,0 +1,85 @@
+name: Podman CI and release
+
+on:
+  push:
+    branches: [podman]
+    tags: ["v*-podman.*"]
+  pull_request:
+    branches: [main, podman]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: go vet ./...
+      - name: Build and verify Linux amd64
+        shell: bash
+        run: |
+          version=dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-podman\.[1-9][0-9]*$ ]]; then
+              echo "Expected a tag in the form vX.Y.Z-podman.N" >&2
+              exit 1
+            fi
+            git merge-base --is-ancestor HEAD refs/remotes/origin/podman
+            version=${GITHUB_REF_NAME#v}
+          fi
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$version" -o dist/dun-linux-amd64 .
+          cd dist
+          LC_ALL=C file dun-linux-amd64 | grep -E 'ELF 64-bit.*x86-64.*statically linked'
+          test "$(./dun-linux-amd64 version)" = "dun $version"
+          sha256sum dun-linux-amd64 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Save verified release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: podman-linux-amd64
+          path: |
+            dist/dun-linux-amd64
+            dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'zerys/dun'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: podman-release-${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: podman-linux-amd64
+          path: dist
+      - name: Publish verified assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS
+          cat > release-notes.md <<EOF
+          基于上游 ${GITHUB_REF_NAME%-podman.*}，提供 Linux amd64 构建。
+
+          CF WS NAT 回源认证默认关闭。启用后，CF WS 监听器使用 HTTPS，Cloudflare 须为该主机名配置 Full (strict) 回源。NAT 回退校验指定网关、请求主机名及独立回源密钥，并保留原有的 Cloudflare IP 放行。若密钥泄露，能经过该网关的请求可重放，须轮换密钥。
+
+          [配置、部署、验证与回滚](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/podman-nat.md)
+          EOF
+          gh release create "$GITHUB_REF_NAME" dun-linux-amd64 SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes-file release-notes.md

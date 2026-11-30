@@ -101,7 +101,7 @@ func proxyHandler(raw string) http.Handler {
 	}
 }
 
-func siteHandler(st *State, ws bool) http.Handler {
+func siteHandler(st *State, ws bool, nat *natOrigin) http.Handler {
 	var dis http.Handler
 	if st.Disguise.Mode == "proxy" {
 		dis = proxyHandler(st.Disguise.URL)
@@ -122,10 +122,10 @@ func siteHandler(st *State, ws bool) http.Handler {
 		subV, subC = "/"+st.Token+"/sub", "/"+st.Token+"/clash"
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// CF WS 的回源端口只回应 Cloudflare，别人直连就当没开过：直接断开，不回任何内容
+		// CF WS 回源验证 Cloudflare 地址，或在 TLS 上验证指定网关和回源密钥。
 		if ws {
 			host, _, _ := net.SplitHostPort(r.RemoteAddr)
-			if !isCFIP(host) {
+			if !isCFIP(host) && !nat.allows(r, host, st.WS.Host) {
 				if hj, ok := w.(http.Hijacker); ok {
 					if c, _, err := hj.Hijack(); err == nil {
 						c.Close()
@@ -135,6 +135,7 @@ func siteHandler(st *State, ws bool) http.Handler {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			r.Header.Del(originAuthHeader)
 		}
 		p := r.URL.Path
 		switch {
@@ -148,6 +149,16 @@ func siteHandler(st *State, ws bool) http.Handler {
 			dis.ServeHTTP(w, r)
 		}
 	})
+}
+
+func wsOriginServer(st *State, nat *natOrigin) *http.Server {
+	srv := &http.Server{Handler: siteHandler(st, true, nat), ReadHeaderTimeout: 15 * time.Second, ErrorLog: quietLog}
+	if nat != nil {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{nat.cert}}
+		srv.Protocols = new(http.Protocols)
+		srv.Protocols.SetHTTP1(true) // WebSocket Upgrade 和拒绝连接时的 Hijack 都使用 HTTP/1.1。
+	}
+	return srv
 }
 
 // 每次请求现读状态，改了优选设置不用重启
@@ -172,7 +183,7 @@ func serve() {
 	if st.Reality != nil && st.TLS != nil {
 		ch := &certHolder{}
 		srv := &http.Server{
-			Handler:           siteHandler(st, false),
+			Handler:           siteHandler(st, false, nil),
 			TLSConfig:         &tls.Config{GetCertificate: ch.get, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
 			ReadHeaderTimeout: 15 * time.Second,
 			ErrorLog:          quietLog,
@@ -188,12 +199,22 @@ func serve() {
 		hopApply(st) // 重启机器后 nat 表是空的，这里补上
 	}
 	if st.WS != nil {
-		srv := &http.Server{Handler: siteHandler(st, true), ReadHeaderTimeout: 15 * time.Second, ErrorLog: quietLog}
+		nat, err := loadNATOrigin()
+		if err != nil {
+			log.Printf("WS NAT 回源兼容未启用: %v", err)
+		}
+		srv := wsOriginServer(st, nat)
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", st.WS.Port))
 		if err != nil {
 			log.Fatalf("WS 端口监听失败: %v", err)
 		}
-		go func() { errs <- srv.Serve(ln) }()
+		go func() {
+			if nat != nil {
+				errs <- srv.ServeTLS(ln, "", "")
+				return
+			}
+			errs <- srv.Serve(ln)
+		}()
 		go wetestLoop()
 	}
 	go renewLoop()
