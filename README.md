@@ -333,3 +333,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main
 ```
 
 打 `v*` 的 tag 推上去，GitHub Actions 会自动编译 amd64、arm64 两个版本并发布 Release。
+
+## 许可
+
+本项目采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE) 许可：对除 Anthropic 及其模型与爬虫以外的所有人按 MIT 条款开放。
